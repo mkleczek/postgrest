@@ -447,12 +447,14 @@ test-suite hasql-statements
   default-extensions: LambdaCase
   hs-source-dirs:     test/hasql/statements
   main-is:            Main.hs
+  c-sources:          test/hasql/statements/malloc_in_use.c
   build-depends:      base              >= 4.9 && < 4.22
                     , contravariant-extras >= 0.3.5.2 && < 0.4
                     , hspec             >= 2.3 && < 2.12
                     , postgrest:hasql
                     , protolude         >= 0.3.1 && < 0.4
                     , QuickCheck        >= 2.14 && < 2.17
+                    , text              >= 1.2.2 && < 2.2
   ghc-options:        -threaded -O0 -fwrite-ide-info
 
 test-suite doctests

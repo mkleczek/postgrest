@@ -2,10 +2,14 @@ module Main where
 
 import Contravariant.Extras (contrazip2)
 import Control.Monad.Fail (fail)
+import Foreign.C.Types (CLLong (..))
 import Protolude
 import System.IO.Error (userError)
+import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.QuickCheck (Property, ioProperty, property, (===), (==>))
+
+import Data.Text qualified as Text
 
 import Hasql.Connection qualified as Connection
 import Hasql.Connection.Setting qualified as Setting
@@ -184,6 +188,24 @@ main = hspec $ do
         `shouldReturn` Right "hello"
       preparedStatements conn `shouldReturn` Right ["SELECT $1", "SELECT $1"]
 
+  around withConnection $ describe "Connection memory" $ do
+    -- libpq enlarges a connection's buffers to hold a whole message; these
+    -- check that the connection gives that memory back afterwards
+    it "gives back the memory of a large row it received" $ \conn -> xfail $ do
+      run (Session.statement 1 receiveStatement) conn `shouldReturn` Right 1
+      mallocGrowth (run (Session.statement largeSize receiveStatement) conn `shouldReturn` Right largeSize)
+        >>= (`shouldSatisfy` (< mebibyte))
+
+    it "gives back the memory of a large row it received in a pipeline" $ \conn -> xfail $ do
+      run (Session.pipeline (Pipeline.statement 1 receiveStatement)) conn `shouldReturn` Right 1
+      mallocGrowth (run (Session.pipeline (Pipeline.statement largeSize receiveStatement)) conn `shouldReturn` Right largeSize)
+        >>= (`shouldSatisfy` (< mebibyte))
+
+    it "gives back the memory of a large parameter it sent" $ \conn -> xfail $ do
+      run (Session.statement "x" sendStatement) conn `shouldReturn` Right 1
+      mallocGrowth (run (Session.statement (Text.replicate largeSize "x") sendStatement) conn `shouldReturn` Right largeSize)
+        >>= (`shouldSatisfy` (< mebibyte))
+
   describe "Transactions interface" $ do
     it "does a ROLLBACK when COMMIT fails" $
       -- we need the postgres user instead of authenticator otherwise the LOAD fails with: access to library "pathological" is not allowed
@@ -215,6 +237,24 @@ main = hspec $ do
     isSyntaxError = \case
       Left (Session.QueryError _ _ (Session.ResultError (Session.ServerError "42601" _ _ _))) -> True
       _ -> False
+    mebibyte :: (Num a) => a
+    mebibyte = 1024 * 1024
+    largeSize :: (Num a) => a
+    largeSize = 16 * mebibyte
+    receiveStatement :: Statement.Statement Int32 Int
+    receiveStatement =
+      Statement.Statement
+        "SELECT repeat('x', $1)"
+        int4Encoder
+        (Text.length <$> Decoders.singleRow (Decoders.column (Decoders.nonNullable Decoders.text)))
+        True
+    sendStatement :: Statement.Statement Text Int
+    sendStatement =
+      Statement.Statement
+        "SELECT length($1)"
+        (Encoders.param (Encoders.nonNullable Encoders.text))
+        (fromIntegral <$> int4Decoder)
+        True
     preparedStatements =
       run $
         Session.statement () $
@@ -223,6 +263,34 @@ main = hspec $ do
             mempty
             (Decoders.rowList $ Decoders.column $ Decoders.nonNullable Decoders.text)
             False
+
+-- | The test is expected to fail, until what it checks is fixed
+xfail :: IO () -> IO ()
+xfail test =
+  try @SomeException test >>= \case
+    Left _ -> pass
+    Right _ -> expectationFailure "expected the test to fail"
+
+-- | How many more bytes are allocated with malloc() after an action than
+-- before it, once the garbage collector has freed what the action left
+-- unreferenced, such as libpq's results
+mallocGrowth :: IO () -> IO Int
+mallocGrowth action = do
+  inUseBefore <- settledMallocInUse
+  action
+  inUseAfter <- settledMallocInUse
+  pure (inUseAfter - inUseBefore)
+  where
+    -- the RTS runs the C finalizers of the dead objects that a GC finds, such
+    -- as PQclear, only once the program is idle
+    settledMallocInUse = do
+      performMajorGC
+      threadDelay 100_000
+      inUse <- malloc_in_use
+      when (inUse < 0) $ pendingWith "the C library doesn't report how much memory malloc() has allocated"
+      pure (fromIntegral inUse)
+
+foreign import ccall unsafe "malloc_in_use" malloc_in_use :: IO CLLong
 
 withConnection :: (Connection.Connection -> IO a) -> IO a
 withConnection = withConnectionSettings []
