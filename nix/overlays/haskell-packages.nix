@@ -1,6 +1,7 @@
 {
   haskell,
   botan3,
+  libpq,
 }:
 
 let
@@ -47,6 +48,19 @@ _: prev: {
   # - To modify and try packages locally, see "Working with locally modified Haskell packages" in the Nix README.
 
   botan-bindings = prev.botan-bindings.override { botan = botan3; };
+
+  # libpq keeps a connection's buffers as large as the largest message it sent
+  # or received, until the connection is closed. The patch shrinks them back
+  # after each query.
+  postgresql-libpq-pkgconfig = lib.overrideCabal prev.postgresql-libpq-pkgconfig (_: {
+    libraryPkgconfigDepends = [
+      (libpq.overrideAttrs (prevAttrs: {
+        patches = (prevAttrs.patches or [ ]) ++ [ ../patches/libpq-shrink-buffers.patch ];
+      }))
+    ];
+    # nixpkgs adds its libpq here too
+    pkg-configDepends = [ ];
+  });
 
   jose-jwt-botan = prev.callHackageDirect {
     pkg = "jose-jwt-botan";

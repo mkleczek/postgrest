@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file. From versio
 - Remove FreeBSD-x86-64 build release artifact in favor of the one provided by [FreshPorts](https://www.freshports.org/www/hs-postgrest) by @taimoorzaeem in 5458
 - Add `db-count-allowed` config to enable table counts in `Prefer: count=...` header by @laurenceisla, @diogob in #2777
 - Remove MacOS-x86-64 build release artifact in favor of one provided by [Homebrew](https://formulae.brew.sh/formula/postgrest) by @taimoorzaeem in #5475
+- Fix memory growing with large request and response bodies, as libpq kept each connection's buffers as large as the largest message by @mkleczek
 
 ### Migration to v18
 

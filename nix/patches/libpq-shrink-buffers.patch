@@ -1,0 +1,155 @@
+From 8b1649bf273da9742f5be4625cd0d4749b8e96dd Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micha=C5=82=20K=C5=82eczek?= <michal@kleczek.org>
+Date: Wed, 16 Dec 2026 09:46:21 +0100
+Subject: [PATCH] libpq: Shrink a connection's buffers after a large message
+
+libpq enlarges a connection's input buffer to hold a whole message,
+such as a large DataRow, and its output buffer to hold a whole message
+being sent, such as a Bind with large parameter values.  Nothing
+shrinks them again: they are freed only by PQfinish().  So a connection
+keeps as much memory as the largest message it ever sent or received,
+for as long as it lives.  An application with many long-lived
+connections, such as one with a connection pool, ends up holding that
+much memory per connection once each connection has handled one large
+message.
+
+At the end of each query cycle, when ReadyForQuery has been consumed,
+shrink either buffer back to its initial size of 16kB if it has grown
+beyond 64kB and holds no unprocessed or unsent data.  No pointers into
+the buffers are held at that point: row values have already been copied
+into the PGresult, and COPY data and notifications into allocations of
+their own.  In pipeline mode this happens at each Sync, and only for a
+buffer that holds nothing for later queries.
+
+Buffers up to 64kB are kept, so ordinary messages don't cause an
+allocation per query.  A connection that handles a larger message in
+every query now gets a new buffer each time.  Where the allocator gives
+such blocks back to the operating system, as musl does, the next large
+message then costs a page fault for each page of it.
+
+Discussion: https://postgr.es/m/15693-0df90da151425ff5@postgresql.org
+---
+ src/interfaces/libpq/fe-connect.c   |  4 +--
+ src/interfaces/libpq/fe-misc.c      | 46 +++++++++++++++++++++++++++++
+ src/interfaces/libpq/fe-protocol3.c |  4 +++
+ src/interfaces/libpq/libpq-int.h    |  9 ++++++
+ 4 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/src/interfaces/libpq/fe-connect.c b/src/interfaces/libpq/fe-connect.c
+index e7770da3a58..f7d7ccd683b 100644
+--- a/src/interfaces/libpq/fe-connect.c
++++ b/src/interfaces/libpq/fe-connect.c
+@@ -5004,9 +5004,9 @@ pqMakeEmptyPGconn(void)
+ 	 * be enlarged anytime it has less than 8K free, so we initially allocate
+ 	 * twice that.
+ 	 */
+-	conn->inBufSize = 16 * 1024;
++	conn->inBufSize = PQ_BUFFER_INITIAL_SIZE;
+ 	conn->inBuffer = (char *) malloc(conn->inBufSize);
+-	conn->outBufSize = 16 * 1024;
++	conn->outBufSize = PQ_BUFFER_INITIAL_SIZE;
+ 	conn->outBuffer = (char *) malloc(conn->outBufSize);
+ 	conn->rowBufLen = 32;
+ 	conn->rowBuf = (PGdataValue *) malloc(conn->rowBufLen * sizeof(PGdataValue));
+diff --git a/src/interfaces/libpq/fe-misc.c b/src/interfaces/libpq/fe-misc.c
+index dca44fdc5d2..0ca07ca7098 100644
+--- a/src/interfaces/libpq/fe-misc.c
++++ b/src/interfaces/libpq/fe-misc.c
+@@ -435,6 +435,52 @@ pqCheckInBufferSpace(size_t bytes_needed, PGconn *conn)
+ 	return EOF;
+ }
+ 
++/*
++ * pqShrinkBuffers: give back buffer space that a large message needed
++ *
++ * The input and output buffers are enlarged to hold a whole message, and
++ * nothing else shrinks them, so without this a connection would keep
++ * memory as large as the largest message it ever sent or received until
++ * it is closed.  This is called at the end of each query cycle, when
++ * ReadyForQuery has been consumed.  A buffer that has grown beyond
++ * PQ_BUFFER_SHRINK_THRESHOLD and holds no data is replaced by one of the
++ * initial size; smaller buffers are kept, so that ordinary messages don't
++ * cause an allocation per query.
++ *
++ * The caller must not hold pointers into either buffer.
++ */
++void
++pqShrinkBuffers(PGconn *conn)
++{
++	char	   *newbuf;
++
++	if (conn->inBufSize > PQ_BUFFER_SHRINK_THRESHOLD &&
++		conn->inStart == conn->inEnd)
++	{
++		/* The buffer is empty, so there is nothing to copy */
++		newbuf = malloc(PQ_BUFFER_INITIAL_SIZE);
++		if (newbuf)
++		{
++			free(conn->inBuffer);
++			conn->inBuffer = newbuf;
++			conn->inBufSize = PQ_BUFFER_INITIAL_SIZE;
++			conn->inStart = conn->inCursor = conn->inEnd = 0;
++		}
++	}
++
++	if (conn->outBufSize > PQ_BUFFER_SHRINK_THRESHOLD &&
++		conn->outCount == 0)
++	{
++		newbuf = malloc(PQ_BUFFER_INITIAL_SIZE);
++		if (newbuf)
++		{
++			free(conn->outBuffer);
++			conn->outBuffer = newbuf;
++			conn->outBufSize = PQ_BUFFER_INITIAL_SIZE;
++		}
++	}
++}
++
+ /*
+  * pqParseDone: after a server-to-client message has successfully
+  * been parsed, advance conn->inStart to account for it.
+diff --git a/src/interfaces/libpq/fe-protocol3.c b/src/interfaces/libpq/fe-protocol3.c
+index 45b80455b0f..4399f89c713 100644
+--- a/src/interfaces/libpq/fe-protocol3.c
++++ b/src/interfaces/libpq/fe-protocol3.c
+@@ -458,6 +458,10 @@ pqParseInput3(PGconn *conn)
+ 		{
+ 			/* Normal case: parsing agrees with specified length */
+ 			pqParseDone(conn, conn->inCursor);
++
++			/* At the end of a query cycle, give back unneeded buffer space */
++			if (id == PqMsg_ReadyForQuery)
++				pqShrinkBuffers(conn);
+ 		}
+ 		else if (conn->error_result && conn->status == CONNECTION_BAD)
+ 		{
+diff --git a/src/interfaces/libpq/libpq-int.h b/src/interfaces/libpq/libpq-int.h
+index c1a72952ff3..380c054e3ef 100644
+--- a/src/interfaces/libpq/libpq-int.h
++++ b/src/interfaces/libpq/libpq-int.h
+@@ -788,6 +788,14 @@ extern int	PQsendCancelRequest(PGconn *cancelConn);
+ 
+ /* === in fe-misc.c === */
+ 
++/*
++ * Initial size of the input and output buffers.  A buffer is enlarged as
++ * needed to hold a whole message; pqShrinkBuffers() shrinks it back to this
++ * size once it has grown beyond PQ_BUFFER_SHRINK_THRESHOLD.
++ */
++#define PQ_BUFFER_INITIAL_SIZE		(16 * 1024)
++#define PQ_BUFFER_SHRINK_THRESHOLD	(64 * 1024)
++
+  /*
+   * "Get" and "Put" routines return 0 if successful, EOF if not. Note that for
+   * Get, EOF merely means the buffer is exhausted, not that there is
+@@ -795,6 +803,7 @@ extern int	PQsendCancelRequest(PGconn *cancelConn);
+   */
+ extern int	pqCheckOutBufferSpace(size_t bytes_needed, PGconn *conn);
+ extern int	pqCheckInBufferSpace(size_t bytes_needed, PGconn *conn);
++extern void pqShrinkBuffers(PGconn *conn);
+ extern void pqParseDone(PGconn *conn, int newInStart);
+ extern int	pqGetc(char *result, PGconn *conn);
+ extern int	pqPutc(char c, PGconn *conn);
+-- 
+2.56.1
+

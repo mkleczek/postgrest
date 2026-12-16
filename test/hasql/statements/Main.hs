@@ -191,17 +191,17 @@ main = hspec $ do
   around withConnection $ describe "Connection memory" $ do
     -- libpq enlarges a connection's buffers to hold a whole message; these
     -- check that the connection gives that memory back afterwards
-    it "gives back the memory of a large row it received" $ \conn -> xfail $ do
+    it "gives back the memory of a large row it received" $ \conn -> do
       run (Session.statement 1 receiveStatement) conn `shouldReturn` Right 1
       mallocGrowth (run (Session.statement largeSize receiveStatement) conn `shouldReturn` Right largeSize)
         >>= (`shouldSatisfy` (< mebibyte))
 
-    it "gives back the memory of a large row it received in a pipeline" $ \conn -> xfail $ do
+    it "gives back the memory of a large row it received in a pipeline" $ \conn -> do
       run (Session.pipeline (Pipeline.statement 1 receiveStatement)) conn `shouldReturn` Right 1
       mallocGrowth (run (Session.pipeline (Pipeline.statement largeSize receiveStatement)) conn `shouldReturn` Right largeSize)
         >>= (`shouldSatisfy` (< mebibyte))
 
-    it "gives back the memory of a large parameter it sent" $ \conn -> xfail $ do
+    it "gives back the memory of a large parameter it sent" $ \conn -> do
       run (Session.statement "x" sendStatement) conn `shouldReturn` Right 1
       mallocGrowth (run (Session.statement (Text.replicate largeSize "x") sendStatement) conn `shouldReturn` Right largeSize)
         >>= (`shouldSatisfy` (< mebibyte))
@@ -263,13 +263,6 @@ main = hspec $ do
             mempty
             (Decoders.rowList $ Decoders.column $ Decoders.nonNullable Decoders.text)
             False
-
--- | The test is expected to fail, until what it checks is fixed
-xfail :: IO () -> IO ()
-xfail test =
-  try @SomeException test >>= \case
-    Left _ -> pass
-    Right _ -> expectationFailure "expected the test to fail"
 
 -- | How many more bytes are allocated with malloc() after an action than
 -- before it, once the garbage collector has freed what the action left
